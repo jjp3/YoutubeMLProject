@@ -1,3 +1,13 @@
+# -------------------------------------------------------------------------
+# AI USAGE CITATION
+# Tool: Co-Pilot
+# Prompt: "I need an Interactive input interface with sliders and drop-down menus allowing users 
+# to input metadata attributes (title length, tag counts, video duration, publish day/time) and 
+# receive real-time engagement predictions. The interactive UI will be constructed in Python using
+# Streamlit and hosted on Streamlit Community Cloud (with a local instance backed up for demonstration).”"
+# Usage: Create the interactive UI for the Youtube Machine Learning project
+# -------------------------------------------------------------------------
+
 import pickle
 from datetime import time
 from pathlib import Path
