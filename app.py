@@ -1,24 +1,33 @@
+import pickle
 from datetime import time
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import streamlit as st
-from sklearn.linear_model import Ridge
-from sklearn.pipeline import make_pipeline
-from sklearn.preprocessing import StandardScaler
 
 
-DATA_PATH = Path(__file__).resolve().parent / "youtube.csv"
+MODEL_PATH = Path(__file__).resolve().parent / "best_youtube_model_demo.pkl"
 DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
 DAY_NUMBERS = {day: number for number, day in enumerate(DAYS)}
-FEATURES = ["title_length", "tag_count", "publish_hour", "publish_day_num"]
-TARGETS = {
-    "Views": "views",
-    "Likes": "likes",
-    "Comments": "comment_count",
-}
-
+DEFAULT_CATEGORY_ID = "24"
+XGB_FEATURES = [
+    "title_length",
+    "title_word_count",
+    "uppercase_ratio",
+    "tag_count",
+    "publish_hour",
+    "publish_day_num",
+    "is_weekend",
+    "days_to_trend",
+    "has_tags",
+    "comments_disabled",
+    "ratings_disabled",
+    "video_error_or_removed",
+    "category_id",
+    "publish_country",
+    "published_day_of_week",
+]
 st.set_page_config(page_title="YouTube Engagement Estimator", page_icon="▶", layout="wide")
 st.markdown(
     """
@@ -50,42 +59,25 @@ st.markdown(
 )
 
 
-@st.cache_resource(show_spinner="Learning from the project dataset...")
-def load_models() -> dict[str, object]:
-    if not DATA_PATH.exists():
+@st.cache_resource(show_spinner="Loading the saved XGBoost model...")
+def load_predictor() -> object:
+    if not MODEL_PATH.exists():
         raise FileNotFoundError(
-            f"Could not find {DATA_PATH.name}. Keep youtube.csv beside app.py."
+            f"Could not find {MODEL_PATH.name}. Keep it beside app.py."
         )
 
-    data = pd.read_csv(
-        DATA_PATH,
-        usecols=["title", "tags", "time_frame", "published_day_of_week", *TARGETS.values()],
-    )
-    data["title_length"] = data["title"].fillna("").astype(str).str.len()
-
-    tags = data["tags"].fillna("").astype(str).str.strip()
-    data["tag_count"] = (tags.str.count(r"\|") + 1).where(
-        tags.ne("") & tags.str.lower().ne("[none]"), 0
-    )
-    data["publish_hour"] = pd.to_numeric(
-        data["time_frame"].astype(str).str.split(":").str[0], errors="coerce"
-    )
-    data["publish_day_num"] = data["published_day_of_week"].map(DAY_NUMBERS)
-
-    usable = data.dropna(subset=FEATURES).copy()
-    features = usable[FEATURES].astype(float)
-    models = {}
-    for label, target in TARGETS.items():
-        values = pd.to_numeric(usable[target], errors="coerce")
-        valid = values.notna() & values.ge(0)
-        model = make_pipeline(StandardScaler(), Ridge(alpha=10.0))
-        model.fit(features.loc[valid], np.log1p(values.loc[valid]))
-        models[label] = model
-    return models
+    with MODEL_PATH.open("rb") as model_file:
+        return pickle.load(model_file)
 
 
 st.title("YouTube Engagement Estimator")
-st.caption("Metadata-based estimates, learned from the project's trending-video dataset.")
+st.caption("Engagement estimate from the saved tuned XGBoost model.")
+
+try:
+    xgb_model = load_predictor()
+except (FileNotFoundError, ValueError, KeyError, AttributeError) as error:
+    st.error(str(error))
+    st.stop()
 
 with st.sidebar:
     st.header("Video metadata")
@@ -96,6 +88,20 @@ with st.sidebar:
         55,
         help="Count every character, including spaces and punctuation. This is one of the model inputs.",
     )
+    title_word_count = st.slider(
+        "Title word count",
+        0,
+        60,
+        9,
+        help="Approximate number of words in the title. The saved model uses this separately from character length.",
+    )
+    uppercase_percent = st.slider(
+        "Uppercase letters (%)",
+        0,
+        100,
+        16,
+        help="Approximate share of title characters that are uppercase letters, from 0% to 100%.",
+    )
     tag_count = st.slider(
         "Number of tags",
         0,
@@ -103,12 +109,12 @@ with st.sidebar:
         15,
         help="Enter the number of tags separated by vertical bars in the source data. This is a model input.",
     )
-    duration_minutes = st.slider(
-        "Video duration (minutes)",
-        1,
-        240,
-        10,
-        help="For reference only. The project dataset has no duration column, so this value does not affect predictions.",
+    days_to_trend = st.slider(
+        "Days from publish to trend",
+        0,
+        30,
+        3,
+        help="The saved model uses the time between publication and the trending snapshot. The training-data median is 3 days.",
     )
     publish_day = st.selectbox(
         "Publish day",
@@ -121,43 +127,52 @@ with st.sidebar:
         range(24),
         index=15,
         format_func=lambda hour: time(hour=hour).strftime("%I:%M %p").lstrip("0"),
-        help="Choose the hour of publication. The selected time is used as an hour-of-day model input.",
+        help="Select the hour of day when the video is published.",
+    )
+    country_options = xgb_model.named_steps["preprocessor"].named_transformers_["cat"].categories_[1].tolist()
+    country_default = country_options.index("US") if "US" in country_options else 0
+    publish_country = st.selectbox(
+        "Publish country",
+        country_options,
+        index=country_default,
+        help="Choose a country represented in the training data.",
     )
 
-st.info(
-    f"Duration: {duration_minutes} min. This is informational only; the available dataset has no duration field, "
-    "so changing it will not change the estimates."
-)
-
 try:
-    models = load_models()
-    input_features = pd.DataFrame(
+    is_weekend = publish_day in ("Saturday", "Sunday")
+    xgb_input = pd.DataFrame(
         [
             {
                 "title_length": title_length,
+                "title_word_count": title_word_count,
+                "uppercase_ratio": uppercase_percent / 100,
                 "tag_count": tag_count,
                 "publish_hour": publish_hour,
                 "publish_day_num": DAY_NUMBERS[publish_day],
+                "is_weekend": int(is_weekend),
+                "days_to_trend": days_to_trend,
+                "has_tags": int(tag_count > 0),
+                "comments_disabled": 0,
+                "ratings_disabled": 0,
+                "video_error_or_removed": 0,
+                "category_id": DEFAULT_CATEGORY_ID,
+                "publish_country": publish_country,
+                "published_day_of_week": publish_day,
             }
         ],
-        columns=FEATURES,
+        columns=XGB_FEATURES,
     )
-    predictions = {
-        label: max(0, int(round(np.expm1(model.predict(input_features)[0]))))
-        for label, model in models.items()
-    }
+    xgb_log_views = float(xgb_model.predict(xgb_input)[0])
+    estimated_views = max(0, int(round(np.expm1(xgb_log_views))))
 
-    st.subheader("Estimated engagement")
+    st.subheader("Estimated views")
     st.caption(
-        "These are approximate counts learned from historical trending-video records, not probabilities or guaranteed results."
+        "Approximate view count from historical trending-video records, not a probability or guaranteed result."
     )
-    metric_columns = st.columns(3)
-    metric_help = {
-        "Views": "Approximate view count for a video with the selected metadata, based on the views recorded for historical trending videos.",
-        "Likes": "Approximate like count for a video with the selected metadata, based on likes recorded for historical trending videos.",
-        "Comments": "Approximate comment count for a video with the selected metadata, based on comments recorded for historical trending videos.",
-    }
-    for column, (label, value) in zip(metric_columns, predictions.items()):
-        column.metric(label, f"{value:,}", help=metric_help[label])
+    st.metric(
+        "Views",
+        f"{estimated_views:,}",
+        help="Predicted view count from the saved tuned XGBoost pipeline. Its log-scale output is converted back to a count.",
+    )
 except (FileNotFoundError, ValueError, KeyError) as error:
     st.error(str(error))
